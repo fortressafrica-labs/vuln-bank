@@ -30,6 +30,9 @@ from collections import defaultdict
 import requests
 from urllib.parse import urlparse
 import platform
+import ipaddress
+import socket
+from urllib.parse import urljoin
 
 # Load environment variables
 load_dotenv()
@@ -711,7 +714,45 @@ def upload_profile_picture(current_user):
             'file_path': file_path  # Vulnerability: Information disclosure
         }), 500
 
-# Upload profile picture by URL (Intentionally Vulnerable to SSRF)
+# Server-side URL import is restricted to an approved external origin allowlist.
+# Targets are re-validated after DNS resolution to block loopback, private,
+# link-local and other non-global addresses (SSRF mitigation).
+ALLOWED_IMPORT_HOSTS = {'vulnbank.org'}
+_GENERIC_IMAGE_FETCH_ERROR = 'Failed to fetch image from the provided URL'
+
+
+def validate_import_url(raw_url):
+    """Return the parsed URL if it targets an approved, publicly routable host."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    try:
+        parts = urlparse(raw_url)
+        if parts.scheme not in ('http', 'https') or not parts.hostname:
+            return None
+        if parts.hostname not in ALLOWED_IMPORT_HOSTS:
+            return None
+        for info in socket.getaddrinfo(parts.hostname, None):
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                return None
+        return parts
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+def safe_fetch_url(raw_url):
+    """Fetch an allowlisted URL without following redirects (each hop is
+    independently validate_import_url-checked by the caller)."""
+    import requests as _requests
+    session = _requests.Session()
+    session.max_redirects = 0
+    parsed = urlparse(raw_url)
+    return session.get(
+        f"{parsed.scheme}://{parsed.netloc}{(parsed.path or '/')}{('?' + parsed.query) if parsed.query else ''}",
+        timeout=10,
+        allow_redirects=False,
+    )
+
+
 @app.route('/upload_profile_picture_url', methods=['POST'])
 @token_required
 def upload_profile_picture_url(current_user):
@@ -722,14 +763,19 @@ def upload_profile_picture_url(current_user):
         if not image_url:
             return jsonify({'status': 'error', 'message': 'image_url is required'}), 400
 
-        # Vulnerabilities:
-        # - No URL scheme/host allowlist (SSRF)
-        # - SSL verification disabled
-        # - Follows redirects
-        # - No content-type or size validation
-        resp = requests.get(image_url, timeout=10, allow_redirects=True, verify=False)
+        # Constrain the request target: scheme + host allowlist, and reject
+        # loopback/private/link-local addresses after DNS resolution (SSRF).
+        if not validate_import_url(image_url):
+            return jsonify({'status': 'error', 'message': _GENERIC_IMAGE_FETCH_ERROR}), 400
+
+        resp = safe_fetch_url(image_url)
+        while 300 <= resp.status_code < 400 and resp.headers.get('Location'):
+            next_url = urljoin(image_url, resp.headers.get('Location'))
+            if not validate_import_url(next_url):
+                return jsonify({'status': 'error', 'message': _GENERIC_IMAGE_FETCH_ERROR}), 400
+            resp = safe_fetch_url(next_url)
         if resp.status_code >= 400:
-            return jsonify({'status': 'error', 'message': f'Failed to fetch URL: HTTP {resp.status_code}'}), 400
+            return jsonify({'status': 'error', 'message': _GENERIC_IMAGE_FETCH_ERROR}), 400
 
         # Derive filename from URL path (user-controlled)
         parsed = urlparse(image_url)
@@ -759,12 +805,13 @@ def upload_profile_picture_url(current_user):
                 'content_length': len(resp.content)
             }
         })
-    except Exception as e:
-        print(f"URL image import error: {str(e)}")
+    except Exception:
+        # Single generic failure: never echo socket/connection errors or
+        # debug_info to users, so reachable-internal ports are not enumerable.
         return jsonify({
             'status': 'error',
-            'message': str(e)
-        }), 500
+            'message': _GENERIC_IMAGE_FETCH_ERROR
+        }), 400
 
 # Update user bio (Stored XSS vulnerability - no input sanitization)
 @app.route('/update_bio', methods=['POST'])
