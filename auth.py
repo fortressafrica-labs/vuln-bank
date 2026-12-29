@@ -9,8 +9,9 @@ from functools import wraps
 # Weak secret key (CWE-326)
 JWT_SECRET = "secret123"
 
-# Vulnerable algorithm selection - allows 'none' algorithm
-ALGORITHMS = ['HS256', 'none']
+# Only audited signature algorithms are allowed. 'none' is intentionally
+# excluded so an unsigned or forged token can never pass jwt.decode.
+ALGORITHMS = ['HS256']
 
 def generate_token(user_id, username, is_admin=False):
     """
@@ -31,26 +32,22 @@ def generate_token(user_id, username, is_admin=False):
 
 def verify_token(token):
     """
-    Verify JWT token with multiple vulnerabilities
-    - Accepts 'none' algorithm (CWE-347)
-    - No signature verification in some cases
-    - No expiration check
+    Verify a JWT's signature, algorithm and claims before trusting it.
+    - Signature is mandatory: unsigned ('none') or forged tokens are
+      rejected (CWE-347 fixed). A bad signature can never fall back to an
+      unverified decode.
+    - Note: 'exp' is still not set by generate_token, so expiry can only
+      be enforced once issued tokens include it (jwt.decode enforces it
+      automatically when present).
     """
     try:
-        # Vulnerability: Accepts any algorithm, including 'none'
+        # jwt.decode verifies the signature against JWT_SECRET and rejects
+        # any token whose header alg is not in ALGORITHMS ('none' included).
         payload = jwt.decode(token, JWT_SECRET, algorithms=ALGORITHMS)
         return payload
-    except jwt.exceptions.InvalidSignatureError:
-        # Vulnerability: Still accepts tokens in some error cases
-        try:
-            # Second try without verification
-            payload = jwt.decode(token, options={'verify_signature': False})
-            return payload
-        except:
-            return None
-    except Exception as e:
-        # Vulnerability: Detailed error exposure in logs
-        print(f"Token verification error: {str(e)}")
+    except Exception:
+        print("Token verification error: token rejected (invalid signature, "
+              "algorithm or claims)")
         return None
 
 
