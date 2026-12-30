@@ -401,7 +401,8 @@ async function fetchTransactions() {
                 return;
             }
             
-            // Vulnerability: innerHTML used with unsanitized data
+            // Encode API data for HTML output: fields below are interpolated into markup
+            // assigned to innerHTML, so every user-supplied value must be escaped first.
             const transactionHtml = data.transactions.map(t => {
                 const isOutgoing = t.from_account === accountNumber;
                 const transactionType = isOutgoing ? 'sent' : 'received';
@@ -410,10 +411,10 @@ async function fetchTransactions() {
                     <div class="transaction-item ${transactionType}">
                         <div class="transaction-details">
                             <div class="transaction-account">
-                                ${isOutgoing ? 'To: ' + t.to_account : 'From: ' + t.from_account}
+                                ${escapeHtml((isOutgoing ? 'To: ' + t.to_account : 'From: ' + t.from_account))}
                             </div>
-                            <div class="transaction-date">${t.timestamp}</div>
-                            ${t.description ? `<div class="transaction-description">${t.description}</div>` : ''}
+                            <div class="transaction-date">${escapeHtml(String(t.timestamp))}</div>
+                            ${t.description ? `<div class="transaction-description">${escapeHtml(String(t.description))}</div>` : ''}
                         </div>
                         <div class="transaction-amount ${transactionType}">
                             ${isOutgoing ? '-' : '+'}$${Math.abs(t.amount)}
@@ -422,6 +423,8 @@ async function fetchTransactions() {
                 `;
             }).join('');
             
+            // transactionHtml only ever contains escapeHtml()-encoded API data,
+            // so innerHTML here parses encoded entities, not attacker markup.
             document.getElementById('transaction-list').innerHTML = transactionHtml;
         } else {
             document.getElementById('transaction-list').innerHTML = '<p style="text-align: center; padding: 2rem;">Error loading transactions</p>';
